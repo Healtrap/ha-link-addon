@@ -98,6 +98,35 @@ ZONES = {
 }
 ZONE_MODES = ("day", "night", "prog", "off")
 
+# Уставки автоматики (input_number). Ключи короткие — они же уходят в командах.
+NUMBERS = {
+    "h_day_low": "input_number.temperatura_vkl_doma_1_etazh_avariia",
+    "h_day_high": "input_number.temperatura_vykl_doma_1_etazh_avariia",
+    "h_night_low": "input_number.temperatura_vkl_doma_1_etazh_noch",
+    "h_night_high": "input_number.temperatura_vykl_doma_1_etazh_noch",
+    "h_prog_target": "input_number.kotel_progrev_target",
+    "h_prog_delta": "input_number.kotel_progrev_delta",
+    "k_day_low": "input_number.temperatura_vkl_doma_kotelnaia_avariia",
+    "k_day_high": "input_number.temperatura_vykl_doma_kotelnaia_avariia",
+    "k_night_low": "input_number.temperatura_vkl_doma_kotelnaia_noch",
+    "k_night_high": "input_number.temperatura_vykl_doma_kotelnaia_noch",
+    "k_prog_target": "input_number.kotelnaia_progrev_target",
+    "k_prog_delta": "input_number.kotelnaia_progrev_delta",
+    "b1_day_low": "input_number.temperatura_vkl_1_etazh_avariia",
+    "b1_day_high": "input_number.temperatura_vykl_1_etazh_avariia",
+    "b1_night_low": "input_number.temperatura_vkl_1_etazh_noch",
+    "b1_night_high": "input_number.temperatura_vykl_1_etazh_noch",
+    "b1_prog_target": "input_number.banya_1etazh_progrev_target",
+    "b1_prog_delta": "input_number.banya_1etazh_progrev_delta",
+    "b2_day_low": "input_number.temperatura_vkl_podval_avariia",
+    "b2_day_high": "input_number.temperatura_vykl_podval_avariia",
+    "b2_night_low": "input_number.temperatura_vkl_podval_noch",
+    "b2_night_high": "input_number.temperatura_vykl_podval_noch",
+    "b2_prog_target": "input_number.banya_podval_progrev_target",
+    "b2_prog_delta": "input_number.banya_podval_progrev_delta",
+}
+NUM_LIMITS = (-30.0, 60.0)
+
 started_at = time.time()
 state_lock = threading.Lock()
 state = {"last_ok": None, "last_error": None, "payload": None}
@@ -132,11 +161,14 @@ def api_get(path):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def service_call(service, entity_ids):
+def service_call(service, entity_ids=None, data=None):
     """POST /core/api/services/<service> для одной или нескольких сущностей."""
-    if isinstance(entity_ids, str):
-        entity_ids = [entity_ids]
-    body = json.dumps({"entity_id": entity_ids}, ensure_ascii=False).encode("utf-8")
+    payload = dict(data or {})
+    if entity_ids is not None:
+        if isinstance(entity_ids, str):
+            entity_ids = [entity_ids]
+        payload["entity_id"] = entity_ids
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         f"http://supervisor/core/api/services/{service}",
         data=body,
@@ -394,6 +426,13 @@ def build_payload(options=None):
     payload["m"] = {k: 1 if st(e) == "on" else 0 for k, e in MODES.items()}
     payload["z"] = zone_modes(st)
 
+    numbers = {}
+    for key, entity_id in NUMBERS.items():
+        value = num(st(entity_id), 1)
+        if value is not None:
+            numbers[key] = value
+    payload["n"] = numbers
+
     history = build_history()
     if history:
         payload["h"] = history
@@ -541,37 +580,69 @@ def write_last_command(command_id):
 
 
 def apply_command(command):
-    """Применяет команду. Возвращает (applied, errors)."""
+    """Применяет команду: режимы зон (`set`) и уставки (`num`).
+
+    Возвращает (applied_modes, applied_numbers, errors).
+    """
     applied = {}
+    applied_numbers = {}
     errors = []
 
     if not isinstance(command, dict):
-        return applied, ["команда должна быть объектом"]
+        return applied, applied_numbers, ["команда должна быть объектом"]
 
     spec = command.get("set")
-    if not isinstance(spec, dict) or not spec:
-        return applied, ["в команде нет блока set"]
+    numbers_spec = command.get("num")
 
-    for zone, raw_mode in spec.items():
-        modes = ZONES.get(zone)
-        if not modes:
-            errors.append(f"неизвестная зона: {zone}")
-            continue
-        mode = str(raw_mode).strip().lower()
-        if mode not in ZONE_MODES:
-            errors.append(f"{zone}: неизвестный режим «{raw_mode}»")
-            continue
-        off_ids = [entity for name, entity in modes.items() if name != mode]
-        try:
-            if off_ids:
-                service_call("automation/turn_off", off_ids)
-            if mode != "off":
-                service_call("automation/turn_on", modes[mode])
-            applied[zone] = mode
-        except Exception as error:  # noqa: BLE001
-            errors.append(f"{zone}: {error}")
+    has_modes = isinstance(spec, dict) and bool(spec)
+    has_numbers = isinstance(numbers_spec, dict) and bool(numbers_spec)
+    if not has_modes and not has_numbers:
+        return applied, applied_numbers, ["в команде нет блоков set/num"]
 
-    return applied, errors
+    if has_modes:
+        for zone, raw_mode in spec.items():
+            modes = ZONES.get(zone)
+            if not modes:
+                errors.append(f"неизвестная зона: {zone}")
+                continue
+            mode = str(raw_mode).strip().lower()
+            if mode not in ZONE_MODES:
+                errors.append(f"{zone}: неизвестный режим «{raw_mode}»")
+                continue
+            off_ids = [entity for name, entity in modes.items() if name != mode]
+            try:
+                if off_ids:
+                    service_call("automation/turn_off", off_ids)
+                if mode != "off":
+                    service_call("automation/turn_on", modes[mode])
+                applied[zone] = mode
+            except Exception as error:  # noqa: BLE001
+                errors.append(f"{zone}: {error}")
+
+    if isinstance(numbers_spec, dict):
+        for key, raw_value in numbers_spec.items():
+            entity_id = NUMBERS.get(str(key))
+            if not entity_id:
+                errors.append(f"неизвестная уставка: {key}")
+                continue
+            try:
+                value = round(float(raw_value), 2)
+            except (TypeError, ValueError):
+                errors.append(f"{key}: не число")
+                continue
+            if not (NUM_LIMITS[0] <= value <= NUM_LIMITS[1]):
+                errors.append(f"{key}: вне диапазона {NUM_LIMITS[0]}…{NUM_LIMITS[1]}")
+                continue
+            try:
+                service_call(
+                    "input_number/set_value",
+                    data={"entity_id": entity_id, "value": value},
+                )
+                applied_numbers[str(key)] = value
+            except Exception as error:  # noqa: BLE001
+                errors.append(f"{key}: {error}")
+
+    return applied, applied_numbers, errors
 
 
 def upload_result(ftp, result):
@@ -615,18 +686,23 @@ def process_commands(options):
             log(f"command {command_id} already applied, file removed")
             return False
 
-        applied, errors = apply_command(command)
+        applied, applied_numbers, errors = apply_command(command)
         result["applied"] = applied
+        if applied_numbers:
+            result["numbers"] = applied_numbers
         result["errors"] = errors
-        result["ok"] = bool(applied) and not errors
+        result["ok"] = (bool(applied) or bool(applied_numbers)) and not errors
 
         if command_id:
             write_last_command(command_id)
         upload_result(ftp, result)
         ftp_delete(ftp, COMMAND_FILE)
 
-        log(f"command {command_id}: applied={applied} errors={errors}")
-        if applied:
+        log(
+            f"command {command_id}: applied={applied} "
+            f"numbers={applied_numbers} errors={errors}"
+        )
+        if applied or applied_numbers:
             # Дать HA пару секунд обновить состояния и сразу опубликовать отчёт.
             time.sleep(3)
             wake.set()
