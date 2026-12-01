@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from ftplib import FTP
@@ -36,6 +37,7 @@ RELAY_URL = os.environ.get(
 )
 HISTORY_HOURS = 24
 HISTORY_STEP = 600
+MAX_EVENTS = 20
 COMMAND_FILE = "command.json"
 RESULT_FILE = "command_result.json"
 LAST_COMMAND_PATH = "/data/last_command.json"
@@ -269,7 +271,96 @@ def build_history():
     return {"step": HISTORY_STEP, "t0": _iso(start), "n": count, "t": result}
 
 
-def build_payload():
+def _reason_code(entry):
+    """0 — неизвестно, 1 — автоматика, 2 — вручную, 3 — смена режима, 4 — скрипт."""
+    if not entry:
+        return 0
+    if entry.get("context_user_id"):
+        service = str(entry.get("context_service") or "")
+        if "toggle" in service or "rezhim" in service:
+            return 3
+        return 2
+    if entry.get("context_domain") == "script":
+        return 4
+    return 1
+
+
+def build_events():
+    """Включения/выключения приборов за сутки: интервалы и причины.
+
+    Формат: {"t0": iso, "v": {"r05": [[начало_мин, конец_мин|None, причина_вкл, причина_выкл], ...]}}
+    """
+    now = int(time.time())
+    start = now - HISTORY_HOURS * 3600
+    params = "&".join(
+        f"entity={urllib.parse.quote(entity_id)}" for entity_id in SWITCHES.values()
+    )
+    path = f"/core/api/logbook/{_iso(start)}?{params}&end_time={_iso(now)}"
+    try:
+        raw = api_get(path)
+    except Exception as error:  # noqa: BLE001
+        log(f"logbook fetch failed: {error}")
+        return None
+
+    known = set(SWITCHES.values())
+    events = {}
+    for item in raw or []:
+        entity_id = item.get("entity_id")
+        if entity_id not in known:
+            continue
+        state = item.get("state")
+        when = item.get("when")
+        if state not in ("on", "off") or not when:
+            continue
+        try:
+            moment = datetime.fromisoformat(
+                str(when).replace("Z", "+00:00")
+            ).timestamp()
+        except ValueError:
+            continue
+        events.setdefault(entity_id, []).append(
+            (moment, state, _reason_code(item))
+        )
+
+    result = {}
+    for key, entity_id in SWITCHES.items():
+        items = sorted(events.get(entity_id, []))
+        intervals = []
+        opened = None
+        for moment, state, code in items:
+            if state == "on" and opened is None:
+                opened = (moment, code)
+            elif state != "on" and opened is not None:
+                intervals.append(
+                    (
+                        max(0, int((opened[0] - start) // 60)),
+                        int((moment - start) // 60),
+                        opened[1],
+                        code,
+                    )
+                )
+                opened = None
+        if opened is not None:
+            intervals.append(
+                (max(0, int((opened[0] - start) // 60)), None, opened[1], 0)
+            )
+
+        cleaned = []
+        for begin, end, code_on, code_off in intervals:
+            if end is not None and end <= begin:
+                continue
+            cleaned.append([begin, end, code_on, code_off])
+        if cleaned:
+            result[key] = cleaned[-MAX_EVENTS:]
+
+    if not result:
+        return None
+    return {"t0": _iso(start), "v": result}
+
+
+def build_payload(options=None):
+    options = options or {}
+    interval = max(1, min(60, int(options.get("interval_minutes") or 5)))
     states = api_get("/core/api/states")
     by_id = {item.get("entity_id"): item for item in states}
 
@@ -280,6 +371,7 @@ def build_payload():
         "schema": 1,
         "ts": now_iso(),
         "up": int(time.time() - started_at),
+        "iv": interval,
     }
 
     try:
@@ -305,6 +397,10 @@ def build_payload():
     history = build_history()
     if history:
         payload["h"] = history
+
+    events = build_events()
+    if events:
+        payload["e"] = events
 
     batteries = {}
     for key, entity_id in BATTERIES.items():
@@ -412,7 +508,7 @@ def write_heartbeat(payload):
 
 def publish_once(options):
     try:
-        payload = build_payload()
+        payload = build_payload(options)
         size = publish(payload, options)
         write_heartbeat(payload)
         with state_lock:
