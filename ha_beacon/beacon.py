@@ -38,6 +38,7 @@ RELAY_URL = os.environ.get(
 HISTORY_HOURS = 24
 HISTORY_STEP = 600
 MAX_EVENTS = 20
+EVENT_LOOKBACK = 6 * 3600
 COMMAND_FILE = "command.json"
 RESULT_FILE = "command_result.json"
 LAST_COMMAND_PATH = "/data/last_command.json"
@@ -317,32 +318,13 @@ def _reason_code(entry):
     return 1
 
 
-def build_events():
-    """Включения/выключения приборов за сутки: интервалы и причины.
-
-    Формат: {"t0": iso, "v": {"r05": [[начало_мин, конец_мин|None, причина_вкл, причина_выкл], ...]}}
-    """
-    now = int(time.time())
-    start = now - HISTORY_HOURS * 3600
-    params = "&".join(
-        f"entity={urllib.parse.quote(entity_id)}" for entity_id in SWITCHES.values()
-    )
-    path = f"/core/api/logbook/{_iso(start)}?{params}&end_time={_iso(now)}"
-    try:
-        raw = api_get(path)
-    except Exception as error:  # noqa: BLE001
-        log(f"logbook fetch failed: {error}")
-        return None
-
-    known = set(SWITCHES.values())
-    events = {}
+def _reason_lookup(raw):
+    """Разбирает logbook в {entity_id: [(ts, code), ...]}."""
+    lookup = {}
     for item in raw or []:
         entity_id = item.get("entity_id")
-        if entity_id not in known:
-            continue
-        state = item.get("state")
         when = item.get("when")
-        if state not in ("on", "off") or not when:
+        if not entity_id or not when:
             continue
         try:
             moment = datetime.fromisoformat(
@@ -350,38 +332,114 @@ def build_events():
             ).timestamp()
         except ValueError:
             continue
-        events.setdefault(entity_id, []).append(
-            (moment, state, _reason_code(item))
+        lookup.setdefault(entity_id, []).append((moment, _reason_code(item)))
+    for value in lookup.values():
+        value.sort()
+    return lookup
+
+
+def _reason_at(lookup, entity_id, moment):
+    """Причина события: ближайшая запись logbook в пределах 5 секунд."""
+    items = lookup.get(entity_id)
+    if not items:
+        return 0
+    best = 0
+    best_delta = 5.0
+    for stamp, code in items:
+        delta = abs(stamp - moment)
+        if delta <= best_delta:
+            best_delta = delta
+            best = code
+    return best
+
+
+def build_events():
+    """Включения/выключения приборов за сутки: интервалы и причины.
+
+    Интервалы строятся по history (там есть переходы через `unavailable`),
+    причины — по logbook. Формат:
+    {"t0": iso, "v": {"r05": [[начало_мин, конец_мин|None, причина_вкл, причина_выкл], ...]}}
+    """
+    now = int(time.time())
+    start = now - HISTORY_HOURS * 3600
+    fetch_start = start - EVENT_LOOKBACK
+    ids = ",".join(SWITCHES.values())
+
+    try:
+        history = api_get(
+            f"/core/api/history/period/{_iso(fetch_start)}"
+            f"?filter_entity_id={ids}&minimal_response&no_attributes"
+            f"&end_time={_iso(now)}"
         )
+    except Exception as error:  # noqa: BLE001
+        log(f"events history failed: {error}")
+        return None
+
+    params = "&".join(
+        f"entity={urllib.parse.quote(entity_id)}" for entity_id in SWITCHES.values()
+    )
+    try:
+        logbook = api_get(
+            f"/core/api/logbook/{_iso(fetch_start)}?{params}&end_time={_iso(now)}"
+        )
+    except Exception as error:  # noqa: BLE001
+        log(f"events logbook failed: {error}")
+        logbook = []
+
+    lookup = _reason_lookup(logbook)
+
+    points = {}
+    for arr in history or []:
+        if not isinstance(arr, list) or not arr:
+            continue
+        entity_id = arr[0].get("entity_id")
+        if entity_id not in SWITCHES.values():
+            continue
+        series = points.setdefault(entity_id, [])
+        for item in arr:
+            stamp = item.get("last_changed") or item.get("last_updated")
+            state = item.get("state")
+            if not stamp:
+                continue
+            try:
+                moment = datetime.fromisoformat(
+                    str(stamp).replace("Z", "+00:00")
+                ).timestamp()
+            except ValueError:
+                continue
+            series.append((moment, state))
 
     result = {}
     for key, entity_id in SWITCHES.items():
-        items = sorted(events.get(entity_id, []))
+        series = sorted(points.get(entity_id, []))
         intervals = []
         opened = None
-        for moment, state, code in items:
+        for moment, state in series:
             if state == "on" and opened is None:
-                opened = (moment, code)
+                opened = moment
             elif state != "on" and opened is not None:
-                intervals.append(
-                    (
-                        max(0, int((opened[0] - start) // 60)),
-                        int((moment - start) // 60),
-                        opened[1],
-                        code,
-                    )
-                )
+                intervals.append((opened, moment))
                 opened = None
         if opened is not None:
-            intervals.append(
-                (max(0, int((opened[0] - start) // 60)), None, opened[1], 0)
-            )
+            intervals.append((opened, None))
 
         cleaned = []
-        for begin, end, code_on, code_off in intervals:
-            if end is not None and end <= begin:
+        for begin, end in intervals:
+            raw_begin = begin
+            begin = max(begin, start)
+            end = now if end is None else min(end, now)
+            if end <= begin or end <= start:
                 continue
-            cleaned.append([begin, end, code_on, code_off])
+            code_on = _reason_at(lookup, entity_id, raw_begin)
+            code_off = 0 if end >= now else _reason_at(lookup, entity_id, end)
+            cleaned.append(
+                [
+                    int((begin - start) // 60),
+                    None if end >= now else int((end - start) // 60),
+                    code_on,
+                    code_off,
+                ]
+            )
         if cleaned:
             result[key] = cleaned[-MAX_EVENTS:]
 
