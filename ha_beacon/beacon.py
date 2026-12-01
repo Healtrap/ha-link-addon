@@ -426,6 +426,7 @@ def build_events():
         cleaned = []
         for begin, end in intervals:
             raw_begin = begin
+            clipped = raw_begin < start
             begin = max(begin, start)
             end = now if end is None else min(end, now)
             if end <= begin or end <= start:
@@ -438,6 +439,7 @@ def build_events():
                     None if end >= now else int((end - start) // 60),
                     code_on,
                     code_off,
+                    1 if clipped else 0,
                 ]
             )
         if cleaned:
