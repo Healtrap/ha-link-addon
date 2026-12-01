@@ -28,7 +28,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 OPTIONS_PATH = "/data/options.json"
 HEALTH_PORT = 8097
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
-RELAY_URL = os.environ.get("RELAY_URL", "https://ha.virvinsky.ru:8443/api/")
+RELAY_URL = os.environ.get(
+    "RELAY_URL", "https://ha.virvinsky.ru:8443/auth/providers"
+)
 COMMAND_FILE = "command.json"
 RESULT_FILE = "command_result.json"
 LAST_COMMAND_PATH = "/data/last_command.json"
@@ -161,6 +163,10 @@ def _relay_once(ctx):
 
 def relay_online(attempts=3, delay=3):
     """Проверяет, живой ли релей (VPS/туннель) — независимо от FTP и HA.
+
+    Дёргаем публичный `/auth/providers`, а НЕ `/api/`: запрос без токена на
+    `/api/` Home Assistant считает неудачным входом и создаёт пользователю
+    уведомление «Login attempt failed».
 
     Туннель иногда переподключается на 1-2 секунды, поэтому одной пробы мало:
     делаем до трёх попыток и считаем релей живым, если ответила хоть одна.
