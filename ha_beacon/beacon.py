@@ -8,6 +8,9 @@
 Дополнительно (с 0.2.0) следит за файлом command.json в том же каталоге на
 хостинге: если он появился — применяет режимы отопления и удаляет файл, чтобы
 команда сработала ровно один раз. Результат пишется в command_result.json.
+
+С 0.3.0 в отчёт добавляется история температур за сутки (блок `h`), чтобы
+приложение рисовало график даже когда HA недоступен.
 """
 
 import ftplib
@@ -31,6 +34,8 @@ SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 RELAY_URL = os.environ.get(
     "RELAY_URL", "https://ha.virvinsky.ru:8443/auth/providers"
 )
+HISTORY_HOURS = 24
+HISTORY_STEP = 600
 COMMAND_FILE = "command.json"
 RESULT_FILE = "command_result.json"
 LAST_COMMAND_PATH = "/data/last_command.json"
@@ -195,6 +200,75 @@ def zone_modes(st):
     return result
 
 
+def _iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_history():
+    """История температур за сутки на равномерной сетке (шаг HISTORY_STEP).
+
+    Нужна приложению, чтобы рисовать график, даже когда HA недоступен:
+    данные лежат в самом beacon.json на домене.
+    """
+    now = int(time.time())
+    start = now - HISTORY_HOURS * 3600
+    ids = ",".join(TEMPS.values())
+    path = (
+        f"/core/api/history/period/{_iso(start)}"
+        f"?filter_entity_id={ids}&minimal_response&no_attributes"
+        f"&end_time={_iso(now)}"
+    )
+    try:
+        raw = api_get(path)
+    except Exception as error:  # noqa: BLE001
+        log(f"history fetch failed: {error}")
+        return None
+
+    points = {}
+    for arr in raw or []:
+        if not isinstance(arr, list) or not arr:
+            continue
+        entity_id = arr[0].get("entity_id")
+        if not entity_id:
+            continue
+        series = points.setdefault(entity_id, [])
+        for item in arr:
+            stamp = item.get("last_changed") or item.get("last_updated")
+            if not stamp:
+                continue
+            try:
+                value = float(item.get("state"))
+            except (TypeError, ValueError):
+                continue
+            try:
+                moment = datetime.fromisoformat(
+                    str(stamp).replace("Z", "+00:00")
+                ).timestamp()
+            except ValueError:
+                continue
+            series.append((moment, value))
+
+    count = (now - start) // HISTORY_STEP + 1
+    result = {}
+    for key, entity_id in TEMPS.items():
+        samples = sorted(points.get(entity_id, []))
+        values = []
+        index = 0
+        last = None
+        for step_index in range(count):
+            moment = start + step_index * HISTORY_STEP
+            while index < len(samples) and samples[index][0] <= moment:
+                last = samples[index][1]
+                index += 1
+            values.append(None if last is None else round(last, 1))
+        if any(value is not None for value in values):
+            result[key] = values
+
+    if not result:
+        return None
+    return {"step": HISTORY_STEP, "t0": _iso(start), "n": count, "t": result}
+
+
 def build_payload():
     states = api_get("/core/api/states")
     by_id = {item.get("entity_id"): item for item in states}
@@ -227,6 +301,10 @@ def build_payload():
     payload["on"] = {k: 1 if st(e) == "on" else 0 for k, e in SWITCHES.items()}
     payload["m"] = {k: 1 if st(e) == "on" else 0 for k, e in MODES.items()}
     payload["z"] = zone_modes(st)
+
+    history = build_history()
+    if history:
+        payload["h"] = history
 
     batteries = {}
     for key, entity_id in BATTERIES.items():
